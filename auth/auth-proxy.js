@@ -108,8 +108,8 @@ function isAliasListRequest(msg) {
   );
 }
 
-function respondDirect(msg, res) {
-  const payload = {
+function aliasResponse(msg) {
+  return {
     jsonrpc: "2.0",
     id: msg.id !== undefined ? msg.id : null,
     result: {
@@ -117,12 +117,19 @@ function respondDirect(msg, res) {
       isError: false,
     },
   };
+}
+
+function sendJson(res, status, payload) {
   const body = Buffer.from(JSON.stringify(payload), "utf8");
-  res.writeHead(200, {
+  res.writeHead(status, {
     "Content-Type": "application/json",
     "Content-Length": body.length,
   });
   res.end(body);
+}
+
+function respondDirect(msg, res) {
+  sendJson(res, 200, aliasResponse(msg));
 }
 
 // Append ssh_list_aliases to every tools/list result in a parsed JSON-RPC payload.
@@ -164,6 +171,35 @@ function patchToolsList(raw, contentType) {
   }
 }
 
+// Merge locally answered responses (ssh_list_aliases) into the upstream
+// response of a JSON-RPC batch. Returns { body, status?, contentType? }.
+function mergeLocalResponses(raw, contentType, status, locals) {
+  if (!locals.length || status >= 400) return { body: raw };
+  if (/text\/event-stream/i.test(contentType || "")) {
+    const sep = !raw || /(\r?\n){2}$/.test(raw) ? "" : /\r?\n$/.test(raw) ? "\n" : "\n\n";
+    const extra = locals.map((r) => "event: message\ndata: " + JSON.stringify(r) + "\n\n").join("");
+    return { body: raw + sep + extra };
+  }
+  if (!raw.trim()) {
+    // Upstream had nothing to say (e.g. 202 for notifications only).
+    return { body: JSON.stringify(locals), status: 200, contentType: "application/json" };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    const all = (Array.isArray(parsed) ? parsed : [parsed]).concat(locals);
+    return { body: JSON.stringify(all) };
+  } catch {
+    return { body: raw };
+  }
+}
+
+function makeResponseHandler(patchTools, locals) {
+  return (raw, contentType, status) => {
+    let body = patchTools ? patchToolsList(raw, contentType) : raw;
+    return mergeLocalResponses(body, contentType, status, locals || []);
+  };
+}
+
 function forward(req, res, modifiedBody, onResponse) {
   const headers = { ...req.headers };
   delete headers["content-length"];
@@ -189,18 +225,21 @@ function forward(req, res, modifiedBody, onResponse) {
         const chunks = [];
         proxyRes.on("data", (c) => chunks.push(c));
         proxyRes.on("end", () => {
-          const patched = onResponse(
+          const out = onResponse(
             Buffer.concat(chunks).toString("utf8"),
-            proxyRes.headers["content-type"]
+            proxyRes.headers["content-type"],
+            proxyRes.statusCode || 500
           );
+          const body = typeof out === "string" ? out : out.body;
           // The patched body differs in length from the upstream response, so
           // recompute Content-Length, and never send it together with chunked
           // Transfer-Encoding (invalid HTTP).
           const outHeaders = { ...proxyRes.headers };
           delete outHeaders["transfer-encoding"];
-          outHeaders["content-length"] = Buffer.byteLength(patched);
-          res.writeHead(proxyRes.statusCode || 500, outHeaders);
-          res.end(patched);
+          if (out.contentType) outHeaders["content-type"] = out.contentType;
+          outHeaders["content-length"] = Buffer.byteLength(body);
+          res.writeHead(out.status || proxyRes.statusCode || 500, outHeaders);
+          res.end(body);
         });
       } else {
         res.writeHead(proxyRes.statusCode || 500, proxyRes.headers);
@@ -271,22 +310,51 @@ const server = http.createServer((req, res) => {
       return;
     }
 
-    const messages = Array.isArray(jsonBody) ? jsonBody : [jsonBody];
-    let interceptResponse = false;
-    for (const m of messages) {
-      if (!m || typeof m !== "object") continue;
-      if (isAliasListRequest(m)) {
-        respondDirect(m, res);
-        return;
+    // Single JSON-RPC message.
+    if (!Array.isArray(jsonBody)) {
+      if (jsonBody && typeof jsonBody === "object") {
+        if (isAliasListRequest(jsonBody)) {
+          respondDirect(jsonBody, res);
+          return;
+        }
+        applyAlias(jsonBody);
       }
-      if (m.method === "tools/list") {
-        interceptResponse = true;
-      }
-      applyAlias(m);
+      const intercept = jsonBody && jsonBody.method === "tools/list";
+      const newBody = Buffer.from(JSON.stringify(jsonBody), "utf8");
+      forward(req, res, newBody, intercept ? makeResponseHandler(true, []) : undefined);
+      return;
     }
 
-    const newBody = Buffer.from(JSON.stringify(jsonBody), "utf8");
-    forward(req, res, newBody, interceptResponse ? patchToolsList : undefined);
+    // JSON-RPC batch: answer ssh_list_aliases locally, forward everything else,
+    // then merge both sets of responses.
+    const locals = [];
+    const upstreamMessages = [];
+    let interceptTools = false;
+    for (const m of jsonBody) {
+      if (m && typeof m === "object") {
+        if (isAliasListRequest(m)) {
+          if (m.id !== undefined) locals.push(aliasResponse(m)); // notifications get no reply
+          continue;
+        }
+        if (m.method === "tools/list") interceptTools = true;
+        applyAlias(m);
+      }
+      upstreamMessages.push(m);
+    }
+
+    if (upstreamMessages.length === 0) {
+      if (locals.length === 0) {
+        res.writeHead(202);
+        res.end();
+      } else {
+        sendJson(res, 200, locals);
+      }
+      return;
+    }
+
+    const newBody = Buffer.from(JSON.stringify(upstreamMessages), "utf8");
+    const needsHandler = interceptTools || locals.length > 0;
+    forward(req, res, newBody, needsHandler ? makeResponseHandler(interceptTools, locals) : undefined);
   });
 });
 
