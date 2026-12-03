@@ -1,28 +1,9 @@
 version: "3.8"
 
 services:
-  # Core MCP SSH server: mingyang91/ssh-mcp, only reachable inside Docker network
-  sshmcp-core:
-    image: mingyang91/ssh-mcp:latest
-    container_name: sshmcp-core
-    restart: unless-stopped
-
-    networks:
-      - highfishNetwork
-
-    # Internal MCP port only
-    expose:
-      - "8000"
-
-    # Optional host data mount (adjust to your environment)
-    volumes:
-      - /home/sshmcp:/data
-
-    environment:
-      RUST_LOG: "info"
-      MCP_PORT: "8000"
-
-  # Auth layer: Node.js API-key auth proxy from GHCR, exposing port 8822
+  # Single gateway container: auth proxy + embedded SSH MCP core + admin UI + optional Telegram bot.
+  # The former separate core container (mingyang91/ssh-mcp) is no longer needed.
+  # After upgrading, remove the old container: docker compose up -d --remove-orphans
   sshmcp-auth:
     image: ghcr.io/jbkunama1/hai.sshmcpauth:latest
     container_name: sshmcp-auth
@@ -35,11 +16,14 @@ services:
       - "8822:8822"   # external:internal
       - "8825:8825"   # admin UI / CLI (alias registry)
 
-    # Alias registry (plaintext SSH credentials) - bind-mount from the host.
-    # Writable so the admin UI can save new aliases.
-    # Keep real credentials out of git; create data/ssh_aliases.json from the sample.
     volumes:
+      # Alias registry (plaintext SSH credentials) - bind-mount from the host.
+      # Writable so the admin UI can save new aliases.
+      # Keep real credentials out of git; create data/ssh_aliases.json from the sample.
       - ./data:/data
+      # Private keys for key_path aliases, read-only. Previously the core container mounted
+      # /home/sshmcp as /data; key_path values must now start with /keys/ (e.g. /keys/id_ed25519).
+      - ${SSHMCP_KEYS_DIR:-/home/sshmcp}:/keys:ro
 
     environment:
       # Values are interpolated from the shell environment or a .env file
@@ -47,9 +31,9 @@ services:
       # CHANGE_ME placeholders so a missing config stays obvious.
       SSHMCP_API_KEY: "${SSHMCP_API_KEY:-CHANGE_ME_WITH_A_LONG_RANDOM_API_KEY}"
 
-      # Target MCP server inside the network.
-      # TARGET_PATH is the upstream endpoint path. mingyang91/ssh-mcp serves
-      # streamable HTTP at "/", so clients still call /mcp on the proxy.
+      # 1 = run the SSH MCP core inside this container (default).
+      # 0 = use an external core; then TARGET_HOST/PORT/PATH below apply.
+      SSHMCP_EMBEDDED_CORE: "${SSHMCP_EMBEDDED_CORE:-1}"
       SSHMCP_TARGET_HOST: "${SSHMCP_TARGET_HOST:-sshmcp-core}"
       SSHMCP_TARGET_PORT: "${SSHMCP_TARGET_PORT:-8000}"
       SSHMCP_TARGET_PATH: "${SSHMCP_TARGET_PATH:-/}"
