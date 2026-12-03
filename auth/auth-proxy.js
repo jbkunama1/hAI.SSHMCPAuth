@@ -4,6 +4,7 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 
 // Normalize env secrets: trim whitespace (newlines sneak in via Portainer/compose)
 // and strip literal wrapping quotes if a YAML value was pasted.
@@ -25,6 +26,17 @@ const ADMIN_PASSWORD = normalizeSecret(process.env.SSHMCP_ADMIN_PASSWORD || "");
 const ALIASES_FILE =
   process.env.SSHMCP_ALIASES_FILE ||
   path.join(__dirname, "data", "ssh_aliases.json");
+
+// Brute-force protection: after AUTH_MAX_FAILS failed attempts within
+// AUTH_WINDOW_MS, a client address is locked out for AUTH_LOCK_MS (HTTP 429).
+// Set SSHMCP_AUTH_MAX_FAILS=0 to disable.
+const intEnv = (name, def) => {
+  const n = parseInt(process.env[name] || "", 10);
+  return Number.isFinite(n) && n >= 0 ? n : def;
+};
+const AUTH_MAX_FAILS = intEnv("SSHMCP_AUTH_MAX_FAILS", 10);
+const AUTH_WINDOW_MS = intEnv("SSHMCP_AUTH_WINDOW_MS", 60000);
+const AUTH_LOCK_MS = intEnv("SSHMCP_AUTH_LOCK_MS", 300000);
 
 if (!API_KEY) {
   console.error("SSHMCP_API_KEY is not set – exiting.");
@@ -263,11 +275,56 @@ function forward(req, res, modifiedBody, onResponse) {
 
 loadAliases();
 
+// Compare SHA-256 digests with timingSafeEqual: constant time and independent
+// of the length of the supplied token.
+const sha256 = (s) => crypto.createHash("sha256").update(String(s), "utf8").digest();
+const API_KEY_DIGEST = sha256(API_KEY);
+
 function isAuthorized(authHeader) {
   const raw = String(authHeader || "").trim();
   // scheme is case-insensitive per RFC 7235; be tolerant of stray whitespace
-  return /^bearer\s+/i.test(raw) && raw.replace(/^bearer\s+/i, "").trim() === API_KEY;
+  if (!/^bearer\s+/i.test(raw)) return false;
+  const token = raw.replace(/^bearer\s+/i, "").trim();
+  return crypto.timingSafeEqual(sha256(token), API_KEY_DIGEST);
 }
+
+// --- Failed-auth tracking per client address ---
+// NOTE: behind a reverse proxy every client may share the proxy's address, so
+// the lockout then applies to all of them. X-Forwarded-For is deliberately
+// not trusted (it is client-controlled).
+const MAX_TRACKED_CLIENTS = 10000;
+const failures = new Map(); // address -> { count, first, lockedUntil }
+
+function clientAddress(req) {
+  return (req.socket && req.socket.remoteAddress) || "unknown";
+}
+
+function lockRemainingMs(addr, now) {
+  if (!AUTH_MAX_FAILS) return 0;
+  const e = failures.get(addr);
+  return e && e.lockedUntil > now ? e.lockedUntil - now : 0;
+}
+
+function recordFailure(addr, now) {
+  if (!AUTH_MAX_FAILS) return;
+  let e = failures.get(addr);
+  if (!e || (e.lockedUntil <= now && now - e.first > AUTH_WINDOW_MS)) {
+    if (!e && failures.size >= MAX_TRACKED_CLIENTS) {
+      failures.delete(failures.keys().next().value); // drop the oldest entry
+    }
+    e = { count: 0, first: now, lockedUntil: 0 };
+    failures.set(addr, e);
+  }
+  e.count += 1;
+  if (e.count >= AUTH_MAX_FAILS) e.lockedUntil = now + AUTH_LOCK_MS;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [addr, e] of failures) {
+    if (e.lockedUntil <= now && now - e.first > AUTH_WINDOW_MS) failures.delete(addr);
+  }
+}, 60000).unref();
 
 const server = http.createServer((req, res) => {
   // Respond to OPTIONS requests directly to prevent them from hitting the
@@ -297,7 +354,22 @@ const server = http.createServer((req, res) => {
     }
   }
 
+  // Locked-out clients are rejected before the key is even compared, so a
+  // brute-force attempt gets no further signal.
+  const addr = clientAddress(req);
+  const now = Date.now();
+  const lockedMs = lockRemainingMs(addr, now);
+  if (lockedMs > 0) {
+    res.writeHead(429, {
+      "Content-Type": "text/plain",
+      "Retry-After": String(Math.ceil(lockedMs / 1000)),
+    });
+    res.end("Too Many Requests");
+    return;
+  }
+
   if (!isAuthorized(req.headers["authorization"])) {
+    recordFailure(addr, now);
     res.writeHead(401, { "Content-Type": "text/plain" });
     res.end("Unauthorized");
     return;
