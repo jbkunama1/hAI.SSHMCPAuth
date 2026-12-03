@@ -1,6 +1,6 @@
 # Syntax: Dockerfile for the SSHMCPAuth auth proxy container
 
-FROM node:18-alpine
+FROM node:22-alpine
 
 # Arbeitsverzeichnis im Container
 WORKDIR /usr/src/app
