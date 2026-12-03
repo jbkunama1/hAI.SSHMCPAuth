@@ -17,8 +17,8 @@ services:
       - "8825:8825"   # admin UI / CLI (alias registry)
 
     volumes:
-      # Alias registry (plaintext SSH credentials) - bind-mount from the host.
-      # Writable so the admin UI can save new aliases.
+      # Alias registry (plaintext SSH credentials) and pinned SSH host keys (known_hosts.json)
+      # - bind-mount from the host. Writable so the admin UI can save new aliases.
       # Keep real credentials out of git; create data/ssh_aliases.json from the sample.
       - ./data:/data
       # Private keys for key_path aliases, read-only. Previously the core container mounted
@@ -37,6 +37,12 @@ services:
       SSHMCP_TARGET_HOST: "${SSHMCP_TARGET_HOST:-sshmcp-core}"
       SSHMCP_TARGET_PORT: "${SSHMCP_TARGET_PORT:-8000}"
       SSHMCP_TARGET_PATH: "${SSHMCP_TARGET_PATH:-/}"
+
+      # SSH host key checking in the embedded core:
+      # tofu = pin the key on first use, reject changes (default); strict = only pre-pinned keys; off = no check.
+      SSHMCP_HOSTKEY_MODE: "${SSHMCP_HOSTKEY_MODE:-tofu}"
+      # Size limit in bytes for ssh_download_file / ssh_upload_file
+      SSHMCP_MAX_FILE_BYTES: "${SSHMCP_MAX_FILE_BYTES:-1048576}"
 
       # Port on which the auth proxy listens inside the container
       SSHMCP_LISTEN_PORT: "${SSHMCP_LISTEN_PORT:-8822}"

@@ -6,6 +6,16 @@
 // Set SSHMCP_EMBEDDED_CORE=0 to use an external core container instead
 // (SSHMCP_TARGET_HOST / SSHMCP_TARGET_PORT then apply as before).
 
+const path = require("path");
+
+// Pinned SSH host keys live next to the alias registry unless configured otherwise.
+if (!process.env.SSHMCP_KNOWN_HOSTS_FILE) {
+  process.env.SSHMCP_KNOWN_HOSTS_FILE = path.join(
+    path.dirname(process.env.SSHMCP_ALIASES_FILE || "/data/ssh_aliases.json"),
+    "known_hosts.json"
+  );
+}
+
 const embedded = process.env.SSHMCP_EMBEDDED_CORE !== "0";
 
 if (embedded) {
