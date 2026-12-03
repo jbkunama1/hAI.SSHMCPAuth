@@ -5,6 +5,10 @@
 // Auth: a single password. Login sets an HttpOnly cookie; the API also
 // accepts "X-Admin-Token: <hmac>" (used by the CLI). Both tokens are an
 // HMAC-SHA256 of the password - possession of the token == admin access.
+//
+// Hardening: constant-time credential checks, lockout after repeated failed
+// logins / wrong tokens (HTTP 429, see SSHMCP_AUTH_* env vars), security
+// headers, and a Secure cookie flag when served behind HTTPS.
 
 const http = require("http");
 const fs = require("fs");
@@ -19,6 +23,13 @@ function tokenFor(password) {
     .createHmac("sha256", String(password))
     .update("sshmcp-admin-session-v1")
     .digest("hex");
+}
+
+// Constant-time string comparison (hashes first, so lengths do not leak).
+function safeEqual(a, b) {
+  const ha = crypto.createHash("sha256").update(String(a), "utf8").digest();
+  const hb = crypto.createHash("sha256").update(String(b), "utf8").digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
 
 function readJson(file) {
@@ -80,9 +91,17 @@ function readBody(req) {
   });
 }
 
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "no-store",
+};
+
 function send(res, status, type, body) {
   const buf = Buffer.from(body, "utf8");
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     "Content-Type": type,
     "Content-Length": buf.length,
   });
@@ -92,6 +111,7 @@ function send(res, status, type, body) {
 function sendJson(res, status, obj, extraHeaders) {
   const buf = Buffer.from(JSON.stringify(obj, null, 2), "utf8");
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     "Content-Type": "application/json",
     "Content-Length": buf.length,
     ...(extraHeaders || {}),
@@ -202,7 +222,11 @@ var APP = (function () {
         body: JSON.stringify({ password: pw }),
       }).then(function (r) {
         if (r.ok) load();
-        else document.getElementById("loginErr").style.display = "block";
+        else {
+          var el = document.getElementById("loginErr");
+          el.textContent = r.status === 429 ? "Zu viele Versuche – bitte später erneut versuchen." : "Falsches Passwort.";
+          el.style.display = "block";
+        }
       });
     };
   }
@@ -335,29 +359,80 @@ APP.load();
 </html>
 `;
 
+const intEnv = (name, def) => {
+  const n = parseInt(process.env[name] || "", 10);
+  return Number.isFinite(n) && n >= 0 ? n : def;
+};
+
 function startAdminServer({ port, password, aliasesFile, onReload }) {
   // Trim: env values from Portainer often carry trailing whitespace/newlines,
-    // or literal wrapping quotes when a YAML value was pasted into the field.
-    let p = String(password || "").trim();
-    if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) {
-      p = p.slice(1, -1).trim();
-    }
-    password = p;
-    if (!password) {
+  // or literal wrapping quotes when a YAML value was pasted into the field.
+  let p = String(password || "").trim();
+  if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) {
+    p = p.slice(1, -1).trim();
+  }
+  password = p;
+  if (!password) {
     console.warn("SSHMCP_ADMIN_PASSWORD is not set - admin server disabled.");
     return null;
   }
+  if (password === "CHANGE_ME_ADMIN" || password.length < 12) {
+    console.warn("WARNING: the admin password is a placeholder or shorter than 12 characters - set a strong SSHMCP_ADMIN_PASSWORD.");
+  }
+
+  const expectedToken = tokenFor(password);
+
+  // Lockout per client address (same settings as the MCP proxy).
+  const maxFails = intEnv("SSHMCP_AUTH_MAX_FAILS", 10);
+  const windowMs = intEnv("SSHMCP_AUTH_WINDOW_MS", 60000);
+  const lockMs = intEnv("SSHMCP_AUTH_LOCK_MS", 300000);
+  const MAX_TRACKED = 10000;
+  const failures = new Map(); // address -> { count, first, lockedUntil }
+
+  const addrOf = (req) => (req.socket && req.socket.remoteAddress) || "unknown";
+  const lockRemaining = (addr, now) => {
+    if (!maxFails) return 0;
+    const e = failures.get(addr);
+    return e && e.lockedUntil > now ? e.lockedUntil - now : 0;
+  };
+  const recordFailure = (addr, now) => {
+    if (!maxFails) return;
+    let e = failures.get(addr);
+    if (!e || (e.lockedUntil <= now && now - e.first > windowMs)) {
+      if (!e && failures.size >= MAX_TRACKED) failures.delete(failures.keys().next().value);
+      e = { count: 0, first: now, lockedUntil: 0 };
+      failures.set(addr, e);
+    }
+    e.count += 1;
+    if (e.count >= maxFails) e.lockedUntil = now + lockMs;
+  };
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [addr, e] of failures) {
+      if (e.lockedUntil <= now && now - e.first > windowMs) failures.delete(addr);
+    }
+  }, 60000);
+  sweep.unref();
+
+  const tooMany = (res, ms) =>
+    sendJson(res, 429, { error: "too many failed attempts" }, { "Retry-After": String(Math.ceil(ms / 1000)) });
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies.sshmcp_admin || req.headers["x-admin-token"];
-    const authed = token === tokenFor(password);
+    const authed = Boolean(token) && safeEqual(token, expectedToken);
+    const addr = addrOf(req);
+    const now = Date.now();
 
-    // Web UI
+    // Web UI (static page, no secrets in it)
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-      return send(res, 200, "text/html", authed ? UI_HTML : UI_HTML);
+      return send(res, 200, "text/html", UI_HTML);
     }
+
+    // Everything below (login + API) is subject to the lockout.
+    const lockedMs = lockRemaining(addr, now);
+    if (lockedMs > 0) return tooMany(res, lockedMs);
 
     // Login (no auth required)
     if (req.method === "POST" && url.pathname === "/login") {
@@ -365,19 +440,25 @@ function startAdminServer({ port, password, aliasesFile, onReload }) {
       let ok = false;
       try {
         const body = JSON.parse(await readBody(req));
-        ok = String(body.password).trim() === password;
+        ok = safeEqual(String(body.password).trim(), password);
       } catch (err) {
         bodyErr = err.message;
       }
-            if (bodyErr || !ok) {
-              return sendJson(res, 401, { error: bodyErr || "invalid password" });
-            }
-            return sendJson(res, 200, { ok: true }, {
-              "Set-Cookie": `sshmcp_admin=${tokenFor(password)}; HttpOnly; SameSite=Lax; Path=/`,
-            });
+      if (bodyErr || !ok) {
+        recordFailure(addr, now);
+        return sendJson(res, 401, { error: bodyErr || "invalid password" });
+      }
+      const secure =
+        (req.socket && req.socket.encrypted) || req.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
+      return sendJson(res, 200, { ok: true }, {
+        "Set-Cookie": `sshmcp_admin=${expectedToken}; HttpOnly; SameSite=Lax; Path=/${secure}`,
+      });
     }
 
     if (!authed) {
+      // Requests without any credential (e.g. the UI probing before login) are
+      // not counted; a presented but wrong token is.
+      if (token) recordFailure(addr, now);
       return sendJson(res, 401, { error: "unauthorized" });
     }
 
@@ -411,31 +492,33 @@ function startAdminServer({ port, password, aliasesFile, onReload }) {
         return sendJson(res, 400, { error: `maximum of ${MAX_ALIASES} aliases reached` });
       }
       aliases[name] = result.entry;
-          try {
-            writeJson(aliasesFile, aliases);
-          } catch (err) {
-            return sendJson(res, 500, { error: "Speichern fehlgeschlagen: " + err.code + " - ist das data/ Verzeichnis beschreibbar?" });
-          }
-          if (onReload) onReload();
-          return sendJson(res, 200, { ok: true, ...publicView(aliases).find((x) => x.alias === name) });
-        }
+      try {
+        writeJson(aliasesFile, aliases);
+      } catch (err) {
+        return sendJson(res, 500, { error: "Speichern fehlgeschlagen: " + err.code + " - ist das data/ Verzeichnis beschreibbar?" });
+      }
+      if (onReload) onReload();
+      return sendJson(res, 200, { ok: true, ...publicView(aliases).find((x) => x.alias === name) });
+    }
 
-        if (req.method === "DELETE" && aliasMatch) {
-          const name = decodeURIComponent(aliasMatch[1]);
-          const aliases = readJson(aliasesFile);
-          if (!aliases[name]) return sendJson(res, 404, { error: "alias not found" });
-          delete aliases[name];
-          try {
-            writeJson(aliasesFile, aliases);
-          } catch (err) {
-            return sendJson(res, 500, { error: "Löschen fehlgeschlagen: " + err.code + " - ist das data/ Verzeichnis beschreibbar?" });
-          }
-          if (onReload) onReload();
-          return sendJson(res, 200, { ok: true });
-        }
+    if (req.method === "DELETE" && aliasMatch) {
+      const name = decodeURIComponent(aliasMatch[1]);
+      const aliases = readJson(aliasesFile);
+      if (!aliases[name]) return sendJson(res, 404, { error: "alias not found" });
+      delete aliases[name];
+      try {
+        writeJson(aliasesFile, aliases);
+      } catch (err) {
+        return sendJson(res, 500, { error: "Löschen fehlgeschlagen: " + err.code + " - ist das data/ Verzeichnis beschreibbar?" });
+      }
+      if (onReload) onReload();
+      return sendJson(res, 200, { ok: true });
+    }
 
     return sendJson(res, 404, { error: "not found" });
   });
+
+  server.on("close", () => clearInterval(sweep));
 
   server.listen(port, () => {
     console.log(`Admin server (alias registry) listening on port ${port}`);
