@@ -282,6 +282,21 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Unauthenticated liveness probe for Docker/Portainer. Exposes nothing but "ok".
+  if (req.method === "GET" || req.method === "HEAD") {
+    const pathOnly = String(req.url || "").split("?")[0];
+    if (pathOnly === "/health") {
+      const body = JSON.stringify({ status: "ok" });
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+        "Cache-Control": "no-store",
+      });
+      res.end(req.method === "HEAD" ? undefined : body);
+      return;
+    }
+  }
+
   if (!isAuthorized(req.headers["authorization"])) {
     res.writeHead(401, { "Content-Type": "text/plain" });
     res.end("Unauthorized");

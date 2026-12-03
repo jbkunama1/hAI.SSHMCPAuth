@@ -24,5 +24,9 @@ ENV SSHMCP_TARGET_HOST=sshmcp-core \
 # API-Key wird NICHT ins Image gebacken, sondern zur Laufzeit per Env gesetzt:
 #   SSHMCP_API_KEY="DEIN_STARKER_API_KEY"
 
+# Liveness-Check: unauthentifizierter /health-Endpunkt des Proxys (BusyBox-wget)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -q -O /dev/null "http://127.0.0.1:${SSHMCP_LISTEN_PORT}/health" || exit 1
+
 # Startkommando: Node.js-Proxy ausführen
 CMD ["node", "./auth-proxy.js"]
