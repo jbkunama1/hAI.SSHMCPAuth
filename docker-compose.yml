@@ -64,6 +64,18 @@ services:
       SSHMCP_ADMIN_PORT: "${SSHMCP_ADMIN_PORT:-8825}"
       SSHMCP_ADMIN_PASSWORD: "${SSHMCP_ADMIN_PASSWORD:-CHANGE_ME_ADMIN}"
 
+      # Brute-force lockout for the proxy and the admin server:
+      # MAX_FAILS failed attempts within WINDOW_MS lock a client address for LOCK_MS (HTTP 429).
+      # MAX_FAILS=0 disables the lockout.
+      SSHMCP_AUTH_MAX_FAILS: "${SSHMCP_AUTH_MAX_FAILS:-10}"
+      SSHMCP_AUTH_WINDOW_MS: "${SSHMCP_AUTH_WINDOW_MS:-60000}"
+      SSHMCP_AUTH_LOCK_MS: "${SSHMCP_AUTH_LOCK_MS:-300000}"
+
+      # Telegram admin bot (long polling). Disabled while the token is empty.
+      # ADMIN_IDS = comma-separated numeric Telegram user IDs (whitelist, required).
+      SSHMCP_TELEGRAM_TOKEN: "${SSHMCP_TELEGRAM_TOKEN:-}"
+      SSHMCP_TELEGRAM_ADMIN_IDS: "${SSHMCP_TELEGRAM_ADMIN_IDS:-}"
+
 networks:
   highfishNetwork:
     external: true
