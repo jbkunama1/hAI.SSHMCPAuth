@@ -1,0 +1,21 @@
+:root { color-scheme: dark; }
+body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 24px; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+.sub { color: #888; font-size: 13px; margin-bottom: 20px; }
+table { border-collapse: collapse; width: 100%; max-width: 860px; background: #1a1a1a; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #2a2a2a; font-size: 14px; }
+th { color: #aaa; font-weight: 600; }
+.mono { font-family: ui-monospace, monospace; word-break: break-all; }
+button, a.btn { background: #2d6cdf; color: #fff; border: 0; border-radius: 6px; padding: 7px 12px; cursor: pointer; font-size: 13px; text-decoration: none; display: inline-block; }
+button.ghost, a.btn.ghost { background: transparent; color: #ccc; border: 1px solid #444; }
+button.danger { background: #b23b3b; }
+form { max-width: 860px; background: #1a1a1a; padding: 16px; border-radius: 8px; margin-top: 16px; }
+label { display: block; color: #aaa; font-size: 12px; margin: 10px 2px 4px; }
+input { width: 100%; box-sizing: border-box; background: #222; color: #eee; border: 1px solid #3a3a3a; border-radius: 6px; padding: 8px; font-size: 14px; }
+.row { display: flex; gap: 10px; }
+.row > div { flex: 1; }
+.row > div.w1 { flex: 0 0 220px; }
+.err { background: #3d1f1f; border: 1px solid #8a3b3b; padding: 10px 12px; border-radius: 6px; margin-top: 12px; }
+.login { max-width: 340px; margin: 80px auto; }
+.badge { font-size: 11px; padding: 2px 7px; border-radius: 10px; background: #2a2a2a; color: #aaa; }
+.badge.key { background: #3b3b7a; color: #c3c3ff; }
