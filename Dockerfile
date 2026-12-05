@@ -8,10 +8,11 @@ WORKDIR /usr/src/app
 # SSH-Bibliothek fuer den eingebetteten Core (pure JavaScript, major 1 gepinnt)
 RUN npm install --omit=dev --no-audit --no-fund ssh2@^1
 
-# Auth-Proxy, Core, Admin-Server, Telegram-Bot und Einstiegspunkt ins Image kopieren
+# Auth-Proxy, Core, Admin-Server, Admin-UI, Telegram-Bot und Einstiegspunkt ins Image kopieren
 COPY auth/auth-proxy.js ./auth-proxy.js
 COPY auth/ssh-core.js ./ssh-core.js
 COPY auth/admin-server.js ./admin-server.js
+COPY auth/admin-ui.html ./admin-ui.html
 COPY auth/telegram-bot.js ./telegram-bot.js
 COPY auth/start.js ./start.js
 COPY auth/manage-aliases.mjs ./manage-aliases.mjs
