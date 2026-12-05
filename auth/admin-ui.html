@@ -1,15 +1,253 @@
 <!DOCTYPE html>
-<html lang='de'>
+<html lang="de">
 <head>
-<meta charset='utf-8'>
-<meta name='viewport' content='width=device-width, initial-scale=1'>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SSH Alias Registry</title>
-<link rel='stylesheet' href='/admin-ui.css'>
+<style>
+:root { color-scheme: dark; }
+body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 20px; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+h2 { font-size: 16px; margin: 24px 0 8px; }
+.sub { color: #888; font-size: 13px; margin-bottom: 16px; }
+.wrap { max-width: 900px; }
+table { border-collapse: collapse; width: 100%; background: #1a1a1a; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #2a2a2a; font-size: 14px; word-break: break-all; }
+th { color: #aaa; font-weight: 600; }
+.mono { font-family: ui-monospace, monospace; }
+button { background: #2d6cdf; color: #fff; border: 0; border-radius: 6px; padding: 7px 12px; cursor: pointer; font-size: 13px; margin: 2px 2px 2px 0; }
+button.ghost { background: transparent; color: #ccc; border: 1px solid #444; }
+button.danger { background: #b23b3b; }
+form, .box { background: #1a1a1a; padding: 16px; border-radius: 8px; margin-bottom: 12px; }
+label { display: block; color: #aaa; font-size: 12px; margin: 10px 2px 4px; }
+input, select, textarea { width: 100%; box-sizing: border-box; background: #222; color: #eee; border: 1px solid #3a3a3a; border-radius: 6px; padding: 8px; font-size: 14px; }
+textarea { min-height: 140px; font-family: ui-monospace, monospace; font-size: 12px; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; }
+.row > div { flex: 1 1 160px; }
+.msg { background: #22331f; border: 1px solid #3e6b35; padding: 10px 12px; border-radius: 6px; margin: 10px 0; white-space: pre-wrap; }
+.err { background: #3d1f1f; border: 1px solid #8a3b3b; padding: 10px 12px; border-radius: 6px; margin: 10px 0; white-space: pre-wrap; }
+.login { max-width: 340px; margin: 80px auto; }
+.badge { font-size: 11px; padding: 2px 7px; border-radius: 10px; background: #2a2a2a; color: #aaa; }
+.badge.key { background: #3b3b7a; color: #c3c3ff; }
+nav { margin-bottom: 14px; }
+nav button.active { background: #444; }
+</style>
 </head>
 <body>
-<div id='app'></div>
-<script src='/admin-ui-core.js'></script>
-<script src='/admin-ui-keys.js'></script>
-<script src='/admin-ui-main.js'></script>
+<div class="wrap" id="app"></div>
+<script>
+(function () {
+  var app = document.getElementById("app");
+  var MAX = 20;
+
+  function esc(s) {
+    var d = document.createElement("div");
+    d.textContent = s == null ? "" : String(s);
+    return d.innerHTML;
+  }
+  function $(id) { return document.getElementById(id); }
+  function api(method, url, body) {
+    var opt = { method: method, headers: {} };
+    if (body !== undefined) { opt.headers["Content-Type"] = "application/json"; opt.body = typeof body === "string" ? body : JSON.stringify(body); }
+    return fetch(url, opt).then(function (r) {
+      if (r.status === 401) { loginScreen(); throw new Error("unauthorized"); }
+      return r.text().then(function (t) {
+        var data = {};
+        try { data = JSON.parse(t); } catch (e) {}
+        return { ok: r.ok, status: r.status, data: data };
+      });
+    });
+  }
+  function showMsg(el, text, isErr) {
+    el.className = isErr ? "err" : "msg";
+    el.textContent = text;
+    el.style.display = "block";
+  }
+
+  function loginScreen() {
+    app.innerHTML =
+      '<form class="login"><h1>SSH Alias Registry</h1>' +
+      '<p class="sub">Admin-Zugang – Passwort eingeben.</p>' +
+      '<label for="pw">Passwort</label><input type="password" id="pw" autofocus>' +
+      '<p style="margin-top:16px"><button type="submit">Anmelden</button></p>' +
+      '<p class="err" id="loginErr" style="display:none"></p></form>';
+    app.querySelector("form").onsubmit = function (ev) {
+      ev.preventDefault();
+      fetch("/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: $("pw").value }) })
+        .then(function (r) {
+          if (r.ok) return showView("aliases");
+          showMsg($("loginErr"), r.status === 429 ? "Zu viele Versuche – bitte später erneut versuchen." : "Falsches Passwort.", true);
+        });
+    };
+  }
+
+  function nav(active) {
+    function b(id, label) { return '<button class="ghost' + (active === id ? " active" : "") + '" data-nav="' + id + '">' + label + "</button>"; }
+    return "<nav>" + b("aliases", "Aliase") + b("hostkeys", "Host-Keys") + b("backup", "Import / Export") + "</nav>";
+  }
+  function bindNav() {
+    app.querySelectorAll("[data-nav]").forEach(function (b) {
+      b.onclick = function () { showView(b.getAttribute("data-nav")); };
+    });
+  }
+  function showView(v) {
+    if (v === "hostkeys") return viewHostkeys();
+    if (v === "backup") return viewBackup();
+    return viewAliases();
+  }
+
+  // ---------- Aliase ----------
+  function viewAliases() {
+    api("GET", "/api/aliases").then(function (r) {
+      var items = r.data.aliases || [];
+      var html = "<h1>SSH Alias Registry</h1>" + nav("aliases") +
+        '<p class="sub">Maximal ' + MAX + " Einträge – verwaltet über den Admin-Port.</p>" +
+        '<p><button id="addBtn">+ Neuer Alias</button></p><div id="listMsg" style="display:none"></div>';
+      if (!items.length) html += '<p style="color:#888">Noch keine Aliase hinterlegt.</p>';
+      else {
+        html += "<table><tr><th>Alias</th><th>Adresse</th><th>User</th><th>Creds</th><th></th></tr>";
+        items.forEach(function (a) {
+          html += "<tr><td class='mono'>" + esc(a.alias) + "</td><td>" + esc(a.host) + ":" + esc(a.port) + "</td><td>" + esc(a.username) + "</td><td>" +
+            (a.hasPassword ? '<span class="badge">pw</span> ' : "") + (a.hasKeyPath ? '<span class="badge key">key</span>' : "") + "</td><td>" +
+            '<button class="ghost" data-edit="' + esc(a.alias) + '">Bearbeiten</button>' +
+            '<button class="danger" data-del="' + esc(a.alias) + '">Löschen</button></td></tr>';
+        });
+        html += "</table>";
+      }
+      app.innerHTML = html;
+      bindNav();
+      $("addBtn").onclick = function () { viewForm(null); };
+      app.querySelectorAll("[data-edit]").forEach(function (b) { b.onclick = function () { viewForm(b.getAttribute("data-edit")); }; });
+      app.querySelectorAll("[data-del]").forEach(function (b) {
+        b.onclick = function () {
+          var n = b.getAttribute("data-del");
+          if (!window.confirm("Alias '" + n + "' löschen?")) return;
+          api("DELETE", "/api/aliases/" + encodeURIComponent(n)).then(function (r2) {
+            if (r2.ok) viewAliases(); else showMsg($("listMsg"), r2.data.error || "Fehler " + r2.status, true);
+          });
+        };
+      });
+    }).catch(function () {});
+  }
+
+  function viewForm(alias) {
+    var isEdit = !!alias;
+    app.innerHTML =
+      "<p><button class='ghost' id='back'>← Zurück</button></p><form id='entryForm'><h1>" + (isEdit ? "Alias bearbeiten: " + esc(alias) : "Neuer Alias") + "</h1>" +
+      '<div class="row"><div><label for="fName">Alias</label><input id="fName" class="mono" placeholder="ssh3"' + (isEdit ? " disabled" : "") + "></div>" +
+      '<div><label for="fHost">Host</label><input id="fHost" placeholder="10.0.0.13"></div>' +
+      '<div><label for="fPort">Port</label><input id="fPort" type="number" value="22" min="1" max="65535"></div>' +
+      '<div><label for="fUser">Username</label><input id="fUser" placeholder="root"></div></div>' +
+      '<div class="row"><div><label for="fPass">Passwort (leer lassen = behalten)</label><input id="fPass" type="password" autocomplete="new-password"></div>' +
+      '<div><label for="fKey">Key-Pfad (z. B. /keys/id_ed25519)</label><input id="fKey" class="mono"></div></div>' +
+      '<p style="margin-top:16px"><button type="submit">Speichern</button></p><p id="formMsg" style="display:none"></p></form>';
+    $("back").onclick = viewAliases;
+    if (isEdit) {
+      api("GET", "/api/aliases/" + encodeURIComponent(alias)).then(function (r) {
+        $("fHost").value = r.data.host || ""; $("fPort").value = r.data.port || 22; $("fUser").value = r.data.username || "";
+      }).catch(function () {});
+    }
+    $("entryForm").onsubmit = function (ev) {
+      ev.preventDefault();
+      var payload = { host: $("fHost").value, port: $("fPort").value, username: $("fUser").value };
+      if ($("fPass").value !== "") payload.password = $("fPass").value;
+      if ($("fKey").value !== "") payload.key_path = $("fKey").value;
+      var name = isEdit ? alias : $("fName").value.trim();
+      api("PUT", "/api/aliases/" + encodeURIComponent(name), payload).then(function (r) {
+        if (r.ok) viewAliases(); else showMsg($("formMsg"), r.data.error || "Fehler " + r.status, true);
+      }).catch(function (e) { showMsg($("formMsg"), "Netzwerkfehler: " + e.message, true); });
+    };
+  }
+
+  // ---------- Host-Keys ----------
+  function viewHostkeys() {
+    api("GET", "/api/hostkeys").then(function (r) {
+      var list = r.data.hostkeys || [];
+      var html = "<h1>Host-Keys</h1>" + nav("hostkeys") +
+        '<p class="sub">Modus: <b>' + esc(r.data.mode || "?") + "</b> (tofu = erster Key wird vertraut, strict = nur gepinnte Keys, off = keine Prüfung). Gepinnte Keys sind für MCP-Clients nur lesbar.</p>" +
+        '<div id="hkMsg" style="display:none"></div>';
+      if (!list.length) html += '<p style="color:#888">Keine Host-Keys gepinnt.</p>';
+      else {
+        html += "<table><tr><th>Adresse</th><th>Fingerprint</th><th>Erstmals gesehen</th><th></th></tr>";
+        list.forEach(function (h) {
+          html += "<tr><td class='mono'>" + esc(h.address) + "</td><td class='mono'>" + esc(h.fingerprint) + "</td><td>" + esc(h.first_seen || "") + "</td><td>" +
+            '<button class="danger" data-forget="' + esc(h.address) + '">Vergessen</button></td></tr>';
+        });
+        html += "</table>";
+      }
+      html += "<h2>Fingerprint festlegen</h2><form id='pinForm'><div class='row'>" +
+        "<div><label for='pAddr'>Adresse (host:port)</label><input id='pAddr' class='mono' placeholder='10.0.0.13:22'></div>" +
+        "<div><label for='pFp'>Fingerprint</label><input id='pFp' class='mono' placeholder='SHA256:...'></div></div>" +
+        "<p style='margin-top:12px'><button type='submit'>Festlegen</button></p></form>";
+      app.innerHTML = html;
+      bindNav();
+      app.querySelectorAll("[data-forget]").forEach(function (b) {
+        b.onclick = function () {
+          var a = b.getAttribute("data-forget");
+          if (!window.confirm("Host-Key für " + a + " vergessen? Beim nächsten Login wird je nach Modus neu gepinnt.")) return;
+          api("DELETE", "/api/hostkeys/" + encodeURIComponent(a)).then(function (r2) {
+            if (r2.ok) viewHostkeys(); else showMsg($("hkMsg"), r2.data.error || "Fehler " + r2.status, true);
+          });
+        };
+      });
+      $("pinForm").onsubmit = function (ev) {
+        ev.preventDefault();
+        var a = $("pAddr").value.trim();
+        api("PUT", "/api/hostkeys/" + encodeURIComponent(a), { fingerprint: $("pFp").value.trim() }).then(function (r2) {
+          if (r2.ok) viewHostkeys(); else showMsg($("hkMsg"), r2.data.error || "Fehler " + r2.status, true);
+        });
+      };
+    }).catch(function () {});
+  }
+
+  // ---------- Import / Export ----------
+  function viewBackup() {
+    app.innerHTML = "<h1>Import / Export</h1>" + nav("backup") +
+      "<div class='box'><b>Export</b><p class='sub'>Ohne Passwörter (zum Weitergeben) oder als Backup mit Passwörtern (sicher aufbewahren!).</p>" +
+      "<a href='/api/export'><button>Export ohne Passwörter</button></a> " +
+      "<button class='danger' id='expSecrets'>Backup mit Passwörtern</button></div>" +
+      "<div class='box'><b>Import</b><p class='sub'>Export-Datei oder reine Alias-Map (JSON). Einträge ohne Zugangsdaten übernehmen die vorhandenen. Max. " + MAX + " Aliase.</p>" +
+      "<label for='impFile'>Datei wählen</label><input type='file' id='impFile' accept='application/json,.json'>" +
+      "<label for='impText'>…oder JSON einfügen</label><textarea id='impText'></textarea>" +
+      "<label for='impMode'>Modus</label><select id='impMode'><option value='merge'>merge – hinzufügen/aktualisieren</option><option value='replace'>replace – komplett ersetzen</option></select>" +
+      "<p style='margin-top:12px'><button class='ghost' id='impDry'>Vorschau (Dry-Run)</button> <button id='impGo'>Importieren</button></p>" +
+      "<div id='impMsg' style='display:none'></div></div>";
+    bindNav();
+    $("expSecrets").onclick = function () {
+      if (window.confirm("Das Backup enthält Passwörter im Klartext. Fortfahren?")) window.location = "/api/export?secrets=1";
+    };
+    $("impFile").onchange = function () {
+      var f = this.files[0];
+      if (!f) return;
+      var rd = new FileReader();
+      rd.onload = function () { $("impText").value = String(rd.result); };
+      rd.readAsText(f);
+    };
+    function run(dry) {
+      var text = $("impText").value.trim();
+      if (!text) return showMsg($("impMsg"), "Bitte Datei wählen oder JSON einfügen.", true);
+      var mode = $("impMode").value;
+      if (!dry && mode === "replace" && !window.confirm("replace ersetzt ALLE vorhandenen Aliase. Fortfahren?")) return;
+      api("POST", "/api/import?mode=" + mode + (dry ? "&dry_run=1" : ""), text).then(function (r) {
+        var d = r.data || {};
+        var lines = [];
+        if (d.error) lines.push("Fehler: " + d.error);
+        if (d.mode) {
+          lines.push((dry ? "Vorschau" : "Import") + " (" + d.mode + "): " + (d.added || []).length + " neu, " + (d.updated || []).length + " aktualisiert, " + (d.removed || []).length + " entfernt, gesamt " + d.total);
+          if ((d.added || []).length) lines.push("neu: " + d.added.join(", "));
+          if ((d.updated || []).length) lines.push("aktualisiert: " + d.updated.join(", "));
+          if ((d.removed || []).length) lines.push("entfernt: " + d.removed.join(", "));
+          (d.errors || []).forEach(function (e) { lines.push("✗ " + e.alias + ": " + e.error); });
+        }
+        showMsg($("impMsg"), lines.join("\n") || ("Fehler " + r.status), !r.ok || (d.errors || []).length > 0);
+      }).catch(function () {});
+    }
+    $("impDry").onclick = function () { run(true); };
+    $("impGo").onclick = function () { run(false); };
+  }
+
+  api("GET", "/api/aliases").then(function () { viewAliases(); }).catch(function () {});
+})();
+</script>
 </body>
 </html>
