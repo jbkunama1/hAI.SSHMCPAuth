@@ -1,10 +1,14 @@
 // auth/admin-server.js
 // Password-protected admin server for the SSH alias registry.
-// Serves a small web UI plus a REST API on the admin port (default 8825).
+// Serves the web UI (auth/admin-ui.html) plus a REST API on the admin port (default 8825).
 // The CLI (auth/manage-aliases.mjs) talks to the same REST API.
 // Auth: a single password. Login sets an HttpOnly cookie; the API also
 // accepts "X-Admin-Token: <hmac>" (used by the CLI). Both tokens are an
 // HMAC-SHA256 of the password - possession of the token == admin access.
+//
+// API: /api/aliases[/<name>], GET /api/export[?secrets=1],
+//      POST /api/import?mode=merge|replace[&dry_run=1],
+//      GET /api/hostkeys, PUT|DELETE /api/hostkeys/<host:port>
 //
 // Hardening: constant-time credential checks, lockout after repeated failed
 // logins / wrong tokens (HTTP 429, see SSHMCP_AUTH_* env vars), security
@@ -17,6 +21,13 @@ const crypto = require("crypto");
 
 const MAX_ALIASES = 20;
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
+const FP_RE = /^SHA256:[A-Za-z0-9+/]{43}$/;
+const ADDR_RE = /^[A-Za-z0-9._:\[\]-]{1,260}$/;
+const UI_FILE = path.join(__dirname, "admin-ui.html");
+
+// Own-property check: names like "constructor" or "toString" are NOT existing aliases.
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 function tokenFor(password) {
   return crypto
@@ -34,7 +45,8 @@ function safeEqual(a, b) {
 
 function readJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
+    const d = JSON.parse(fs.readFileSync(file, "utf8"));
+    return isPlainObject(d) ? d : {};
   } catch {
     return {};
   }
@@ -43,7 +55,7 @@ function readJson(file) {
 // Atomic write: write a temp file, then rename over the target.
 function writeJson(file, data) {
   const tmp = file + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
   fs.renameSync(tmp, file);
 }
 
@@ -119,12 +131,21 @@ function sendJson(res, status, obj, extraHeaders) {
   res.end(buf);
 }
 
+function decode(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return null;
+  }
+}
+
 // Validate one entry for create (existing == null) or update.
 // Returns { error } or { entry }.
 function validateEntry(name, body, existing) {
   if (!NAME_RE.test(name)) {
     return { error: "invalid alias name (a-z0-9, _ , - , max 32 chars)" };
   }
+  if (!isPlainObject(body)) return { error: "entry must be an object" };
   if (body.host !== undefined && (typeof body.host !== "string" || !body.host.trim())) {
     return { error: "host must be a non-empty string" };
   }
@@ -166,205 +187,51 @@ function validateEntry(name, body, existing) {
   return { entry };
 }
 
-const UI_HTML = `<!DOCTYPE html>
-<html lang="de">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SSH Alias Registry</title>
-<style>
-  :root { color-scheme: dark; }
-  body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 24px; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  .sub { color: #888; font-size: 13px; margin-bottom: 20px; }
-  table { border-collapse: collapse; width: 100%; max-width: 860px; background: #1a1a1a; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #2a2a2a; font-size: 14px; }
-  th { color: #aaa; font-weight: 600; }
-  .mono { font-family: ui-monospace, monospace; }
-  button { background: #2d6cdf; color: #fff; border: 0; border-radius: 6px; padding: 7px 12px; cursor: pointer; font-size: 13px; }
-  button.ghost { background: transparent; color: #ccc; border: 1px solid #444; }
-  button.danger { background: #b23b3b; }
-  form { max-width: 860px; background: #1a1a1a; padding: 16px; border-radius: 8px; }
-  label { display: block; color: #aaa; font-size: 12px; margin: 10px 2px 4px; }
-  input { width: 100%; box-sizing: border-box; background: #222; color: #eee; border: 1px solid #3a3a3a; border-radius: 6px; padding: 8px; font-size: 14px; }
-  .row { display: flex; gap: 10px; }
-  .row > div { flex: 1; }
-  .row > div.w1 { flex: 0 0 220px; }
-  .msg { background: #22331f; border: 1px solid #3e6b35; padding: 10px 12px; border-radius: 6px; margin-bottom: 14px; }
-  .err { background: #3d1f1f; border-color: #8a3b3b; }
-  .login { max-width: 340px; margin: 80px auto; }
-  .badge { font-size: 11px; padding: 2px 7px; border-radius: 10px; background: #2a2a2a; color: #aaa; }
-  .badge.key { background: #3b3b7a; color: #c3c3ff; }
-</style>
-</head>
-<body>
-<div id="app"></div>
-<script>
-var APP = (function () {
-  var app = document.getElementById("app");
-
-  function loginScreen() {
-    app.innerHTML =
-      '<form class="login">' +
-      "<h1>SSH Alias Registry</h1>" +
-      '<p class="sub">Admin-Zugang – Passwort eingeben.</p>' +
-      '<label for="pw">Passwort</label>' +
-      '<input type="password" id="pw" autofocus>' +
-      '<p style="margin-top:16px"><button type="submit">Anmelden</button></p>' +
-      '<p class="err" id="loginErr" style="display:none">Falsches Passwort.</p>' +
-      "</form>";
-    app.querySelector("form").onsubmit = function (ev) {
-      ev.preventDefault();
-      var pw = document.getElementById("pw").value;
-      fetch("/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password: pw }),
-      }).then(function (r) {
-        if (r.ok) load();
-        else {
-          var el = document.getElementById("loginErr");
-          el.textContent = r.status === 429 ? "Zu viele Versuche – bitte später erneut versuchen." : "Falsches Passwort.";
-          el.style.display = "block";
-        }
-      });
-    };
+// Export format: { version: 1, exported_at, secrets, aliases: { name: {...} } }.
+// Without secrets, passwords are left out (entries keep host/port/username/key_path).
+function buildExport(aliases, withSecrets) {
+  const out = {};
+  for (const name of Object.keys(aliases).sort()) {
+    const a = aliases[name];
+    const e = { host: a.host, port: a.port != null ? a.port : 22, username: a.username };
+    if (a.key_path) e.key_path = a.key_path;
+    if (withSecrets && a.password) e.password = a.password;
+    out[name] = e;
   }
+  return { version: 1, exported_at: new Date().toISOString(), secrets: Boolean(withSecrets), aliases: out };
+}
 
-  function esc(s) {
-    var d = document.createElement("div");
-    d.textContent = s == null ? "" : String(s);
-    return d.innerHTML;
+// Accepts the export format ({version, aliases}) or a plain alias map.
+function extractImportMap(body) {
+  if (!isPlainObject(body)) return { error: "import body must be a JSON object" };
+  if (own(body, "aliases") && isPlainObject(body.aliases) && typeof body.aliases.host !== "string") {
+    return { map: body.aliases };
   }
+  return { map: body };
+}
 
-  function rowHtml(a) {
-    return (
-      "<tr>" +
-      '<td class="mono">' + esc(a.alias) + "</td>" +
-      "<td>" + esc(a.host) + ":" + esc(a.port) + "</td>" +
-      "<td>" + esc(a.username) + "</td>" +
-      "<td>" + (a.hasPassword ? '<span class="badge">pw</span> ' : "") + (a.hasKeyPath ? '<span class="badge key">key</span>' : "") + "</td>" +
-      "<td>" +
-      '<button class="ghost" data-edit="' + esc(a.alias) + '">Bearbeiten</button> ' +
-      '<button class="danger" data-del="' + esc(a.alias) + '">Löschen</button>' +
-      "</td>" +
-      "</tr>"
-    );
+// Compute the result of an import without touching the disk.
+// Entries without credentials inherit the existing alias' credentials.
+function planImport(current, importMap, mode) {
+  const names = Object.keys(importMap);
+  const errors = [];
+  const valid = {};
+  for (const name of names) {
+    const existing = own(current, name) ? current[name] : null;
+    const r = validateEntry(name, importMap[name], existing);
+    if (r.error) errors.push({ alias: name, error: r.error });
+    else valid[name] = r.entry;
   }
+  const next = mode === "replace" ? {} : { ...current };
+  for (const name of Object.keys(valid)) next[name] = valid[name];
+  const nextNames = Object.keys(next);
+  const added = Object.keys(valid).filter((n) => !own(current, n)).sort();
+  const updated = Object.keys(valid).filter((n) => own(current, n)).sort();
+  const removed = mode === "replace" ? Object.keys(current).filter((n) => !own(next, n)).sort() : [];
+  return { next, valid, errors, added, updated, removed, total: nextNames.length, count: names.length };
+}
 
-  function showForm(alias) {
-    var isEdit = !!alias;
-    app.innerHTML =
-      (alias ? "<p><button class='ghost' id='back'>← Zurück</button></p>" : "") +
-      "<form id='entryForm'>" +
-      "<h1>" + (isEdit ? "Alias bearbeiten: " + esc(alias) : "Neuer Alias") + "</h1>" +
-      '<div class="row">' +
-      '<div><label for="fName">Alias</label><input id="fName" class="mono" placeholder="ssh3"' + (isEdit ? " disabled" : "") + "></div>" +
-      '<div class="w1"><label for="fHost">Host</label><input id="fHost" placeholder="10.0.0.13"></div>' +
-      '<div><label for="fPort">Port</label><input id="fPort" type="number" value="22" min="1" max="65535"></div>' +
-      '<div><label for="fUser">Username</label><input id="fUser" placeholder="root"></div>' +
-      "</div>" +
-      '<div class="row">' +
-      '<div><label for="fPass">Passwort (leer lassen = behalten)</label><input id="fPass" type="password" autocomplete="new-password"></div>' +
-      '<div><label for="fKey">Key-Pfad (optional, ersetzt Passwort)</label><input id="fKey" class="mono" placeholder="/keys/id_ed25519"></div>' +
-      "</div>" +
-      '<p style="margin-top:16px"><button type="submit">Speichern</button></p>' +
-      "<p class='err' id='formErr' style='display:none'></p>" +
-      "</form>";
-
-    if (isEdit) {
-      document.getElementById("back").onclick = load;
-      fetch("/api/aliases/" + encodeURIComponent(alias)).then(function (r) {
-        r.json().then(function (a) {
-          document.getElementById("fHost").value = a.host || "";
-          document.getElementById("fPort").value = a.port || 22;
-          document.getElementById("fUser").value = a.username || "";
-        });
-      });
-    }
-
-    document.getElementById("entryForm").onsubmit = function (ev) {
-      ev.preventDefault();
-      var payload = {
-        host: document.getElementById("fHost").value,
-        port: document.getElementById("fPort").value,
-        username: document.getElementById("fUser").value,
-      };
-      var pw = document.getElementById("fPass").value;
-      var key = document.getElementById("fKey").value;
-      if (pw !== "") payload.password = pw;
-      if (key !== "") payload.key_path = key;
-      var name = isEdit ? alias : document.getElementById("fName").value.trim();
-      fetch("/api/aliases/" + encodeURIComponent(name), {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      }).then(function (r) {
-        if (r.ok) load();
-        else
-                r.text().then(function (t) {
-                  var msg = "Fehler " + r.status;
-                  try { msg = JSON.parse(t).error || msg; } catch (e) {}
-                  var el = document.getElementById("formErr");
-                  el.textContent = msg;
-                  el.style.display = "block";
-                });
-            }).catch(function (err) {
-              var el = document.getElementById("formErr");
-              el.textContent = "Netzwerkfehler: " + err.message;
-              el.style.display = "block";
-            });
-    };
-  }
-
-  function load() {
-    fetch("/api/aliases").then(function (r) {
-      if (r.status === 401) return loginScreen();
-      r.json().then(function (data) {
-        var items = data.aliases || [];
-        var html =
-          "<h1>SSH Alias Registry</h1>" +
-          '<p class="sub">Maximal ' + 20 + ' Einträge – verwaltet über Admin-Port. Zugangsdaten bleiben lokal (Datei ' + "data/ssh_aliases.json" + ").</p>";
-        html += '<p><button id="addBtn">+ Neuer Alias</button></p>';
-        if (!items.length) html += "<p style='color:#888'>Noch keine Aliase hinterlegt.</p>";
-        else {
-          html += "<table><tr><th>Alias</th><th>Adresse</th><th>User</th><th>Creds</th><th></th></tr>";
-          items.forEach(function (a) { html += rowHtml(a); });
-          html += "</table>";
-        }
-        app.innerHTML = html;
-        var addBtn = document.getElementById("addBtn");
-        if (addBtn) addBtn.onclick = function () { showForm(null); };
-        app.querySelectorAll("[data-edit]").forEach(function (b) {
-          b.onclick = function () { showForm(b.getAttribute("data-edit")); };
-        });
-        app.querySelectorAll("[data-del]").forEach(function (b) {
-          b.onclick = function () {
-            if (!window.confirm("Alias '" + b.getAttribute("data-del") + "' löschen?")) return;
-            fetch("/api/aliases/" + encodeURIComponent(b.getAttribute("data-del")), { method: "DELETE" }).then(function (r) {
-              if (r.ok) load();
-            });
-          };
-        });
-      });
-    });
-  }
-
-  return { login: loginScreen, load: load };
-})();
-
-APP.load();
-</script>
-</body>
-</html>
-`;
-
-const intEnv = (name, def) => {
-  const n = parseInt(process.env[name] || "", 10);
-  return Number.isFinite(n) && n >= 0 ? n : def;
-};
-
-function startAdminServer({ port, password, aliasesFile, onReload }) {
+function startAdminServer({ port, password, aliasesFile, onReload, knownHostsFile, knownHosts }) {
   // Trim: env values from Portainer often carry trailing whitespace/newlines,
   // or literal wrapping quotes when a YAML value was pasted into the field.
   let p = String(password || "").trim();
@@ -382,7 +249,28 @@ function startAdminServer({ port, password, aliasesFile, onReload }) {
 
   const expectedToken = tokenFor(password);
 
+  // Host-key store (shared file with the SSH core); created lazily.
+  let hk = knownHosts || null;
+  const getKnownHosts = () => {
+    if (!hk) {
+      const file =
+        knownHostsFile ||
+        process.env.SSHMCP_KNOWN_HOSTS_FILE ||
+        path.join(path.dirname(aliasesFile), "known_hosts.json");
+      hk = require("./ssh-core.js").createKnownHosts(file);
+    }
+    return hk;
+  };
+  const hostKeyMode = () => {
+    const m = String(process.env.SSHMCP_HOSTKEY_MODE || "tofu").toLowerCase();
+    return ["tofu", "strict", "off"].includes(m) ? m : "tofu";
+  };
+
   // Lockout per client address (same settings as the MCP proxy).
+  const intEnv = (name, def) => {
+    const n = parseInt(process.env[name] || "", 10);
+    return Number.isFinite(n) && n >= 0 ? n : def;
+  };
   const maxFails = intEnv("SSHMCP_AUTH_MAX_FAILS", 10);
   const windowMs = intEnv("SSHMCP_AUTH_WINDOW_MS", 60000);
   const lockMs = intEnv("SSHMCP_AUTH_LOCK_MS", 300000);
@@ -417,7 +305,18 @@ function startAdminServer({ port, password, aliasesFile, onReload }) {
   const tooMany = (res, ms) =>
     sendJson(res, 429, { error: "too many failed attempts" }, { "Retry-After": String(Math.ceil(ms / 1000)) });
 
-  const server = http.createServer(async (req, res) => {
+  const saveAliases = (res, aliases, failMsg) => {
+    try {
+      writeJson(aliasesFile, aliases);
+    } catch (err) {
+      sendJson(res, 500, { error: failMsg + err.code + " - ist das data/ Verzeichnis beschreibbar?" });
+      return false;
+    }
+    if (onReload) onReload();
+    return true;
+  };
+
+  async function handle(req, res) {
     const url = new URL(req.url, "http://localhost");
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies.sshmcp_admin || req.headers["x-admin-token"];
@@ -425,9 +324,15 @@ function startAdminServer({ port, password, aliasesFile, onReload }) {
     const addr = addrOf(req);
     const now = Date.now();
 
-    // Web UI (static page, no secrets in it)
+    // Web UI (single static file, no secrets in it)
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-      return send(res, 200, "text/html", UI_HTML);
+      let html;
+      try {
+        html = fs.readFileSync(UI_FILE, "utf8");
+      } catch {
+        return send(res, 500, "text/plain; charset=utf-8", "admin-ui.html fehlt im Image (Dockerfile: COPY auth/admin-ui.html ./admin-ui.html)");
+      }
+      return send(res, 200, "text/html; charset=utf-8", html);
     }
 
     // Everything below (login + API) is subject to the lockout.
@@ -464,58 +369,154 @@ function startAdminServer({ port, password, aliasesFile, onReload }) {
 
     const base = "/api/aliases";
     const aliasMatch = url.pathname.match(/^\/api\/aliases\/([^/]+)$/);
+    const hostKeyMatch = url.pathname.match(/^\/api\/hostkeys\/([^/]+)$/);
 
     if (req.method === "GET" && url.pathname === base) {
       return sendJson(res, 200, { aliases: publicView(readJson(aliasesFile)) });
     }
 
-    if (req.method === "GET" && aliasMatch) {
-      const name = decodeURIComponent(aliasMatch[1]);
-      const aliases = readJson(aliasesFile);
-      if (!aliases[name]) return sendJson(res, 404, { error: "alias not found" });
-      return sendJson(res, 200, { alias: name, ...publicView(aliases).find((x) => x.alias === name) });
+    if (aliasMatch) {
+      const name = decode(aliasMatch[1]);
+      if (name === null) return sendJson(res, 400, { error: "invalid alias name encoding" });
+
+      if (req.method === "GET") {
+        const aliases = readJson(aliasesFile);
+        if (!own(aliases, name)) return sendJson(res, 404, { error: "alias not found" });
+        return sendJson(res, 200, { alias: name, ...publicView(aliases).find((x) => x.alias === name) });
+      }
+
+      if (req.method === "PUT") {
+        let body;
+        try {
+          body = JSON.parse(await readBody(req));
+        } catch (err) {
+          return sendJson(res, 400, { error: "invalid JSON: " + err.message });
+        }
+        const aliases = readJson(aliasesFile);
+        const existing = own(aliases, name) ? aliases[name] : null;
+        const result = validateEntry(name, body, existing);
+        if (result.error) return sendJson(res, 400, { error: result.error });
+        if (!existing && Object.keys(aliases).length >= MAX_ALIASES) {
+          return sendJson(res, 400, { error: `maximum of ${MAX_ALIASES} aliases reached` });
+        }
+        aliases[name] = result.entry;
+        if (!saveAliases(res, aliases, "Speichern fehlgeschlagen: ")) return;
+        return sendJson(res, 200, { ok: true, ...publicView(aliases).find((x) => x.alias === name) });
+      }
+
+      if (req.method === "DELETE") {
+        const aliases = readJson(aliasesFile);
+        if (!own(aliases, name)) return sendJson(res, 404, { error: "alias not found" });
+        delete aliases[name];
+        if (!saveAliases(res, aliases, "Löschen fehlgeschlagen: ")) return;
+        return sendJson(res, 200, { ok: true });
+      }
     }
 
-    if (req.method === "PUT" && aliasMatch) {
-      const name = decodeURIComponent(aliasMatch[1]);
+    // ----- export -----
+    if (req.method === "GET" && url.pathname === "/api/export") {
+      const withSecrets = url.searchParams.get("secrets") === "1";
+      const date = new Date().toISOString().slice(0, 10);
+      const filename = `ssh_aliases${withSecrets ? "_backup" : ""}-${date}.json`;
+      return sendJson(res, 200, buildExport(readJson(aliasesFile), withSecrets), {
+        "Content-Disposition": `attachment; filename="${filename}"`,
+      });
+    }
+
+    // ----- import -----
+    if (req.method === "POST" && url.pathname === "/api/import") {
+      const mode = url.searchParams.get("mode") || "merge";
+      if (mode !== "merge" && mode !== "replace") {
+        return sendJson(res, 400, { error: "mode must be merge or replace" });
+      }
+      const dryRun = url.searchParams.get("dry_run") === "1";
       let body;
       try {
         body = JSON.parse(await readBody(req));
       } catch (err) {
         return sendJson(res, 400, { error: "invalid JSON: " + err.message });
       }
-      const aliases = readJson(aliasesFile);
-      const existing = aliases[name] || null;
-      const result = validateEntry(name, body, existing);
-      if (result.error) return sendJson(res, 400, { error: result.error });
-      if (!existing && Object.keys(aliases).length >= MAX_ALIASES) {
-        return sendJson(res, 400, { error: `maximum of ${MAX_ALIASES} aliases reached` });
+      const ex = extractImportMap(body);
+      if (ex.error) return sendJson(res, 400, { error: ex.error });
+      if (Object.keys(ex.map).length === 0) return sendJson(res, 400, { error: "no aliases to import" });
+
+      const current = readJson(aliasesFile);
+      const plan = planImport(current, ex.map, mode);
+      const summary = {
+        mode,
+        dry_run: dryRun,
+        added: plan.added,
+        updated: plan.updated,
+        removed: plan.removed,
+        errors: plan.errors,
+        total: plan.total,
+      };
+      if (mode === "replace" && plan.errors.length) {
+        return sendJson(res, 400, { ok: false, error: "replace aborted: not all entries are valid", ...summary, added: [], updated: [], removed: [] });
       }
-      aliases[name] = result.entry;
-      try {
-        writeJson(aliasesFile, aliases);
-      } catch (err) {
-        return sendJson(res, 500, { error: "Speichern fehlgeschlagen: " + err.code + " - ist das data/ Verzeichnis beschreibbar?" });
+      if (plan.total > MAX_ALIASES) {
+        return sendJson(res, 400, { ok: false, error: `maximum of ${MAX_ALIASES} aliases exceeded`, ...summary, added: [], updated: [], removed: [] });
       }
-      if (onReload) onReload();
-      return sendJson(res, 200, { ok: true, ...publicView(aliases).find((x) => x.alias === name) });
+      if (!Object.keys(plan.valid).length) {
+        return sendJson(res, 400, { ok: false, error: "no valid entries", ...summary });
+      }
+      if (dryRun) return sendJson(res, 200, { ok: true, ...summary });
+      if (!saveAliases(res, plan.next, "Import fehlgeschlagen: ")) return;
+      return sendJson(res, 200, { ok: true, ...summary });
     }
 
-    if (req.method === "DELETE" && aliasMatch) {
-      const name = decodeURIComponent(aliasMatch[1]);
-      const aliases = readJson(aliasesFile);
-      if (!aliases[name]) return sendJson(res, 404, { error: "alias not found" });
-      delete aliases[name];
+    // ----- host keys -----
+    if (req.method === "GET" && url.pathname === "/api/hostkeys") {
       try {
-        writeJson(aliasesFile, aliases);
+        return sendJson(res, 200, { mode: hostKeyMode(), hostkeys: getKnownHosts().list() });
       } catch (err) {
-        return sendJson(res, 500, { error: "Löschen fehlgeschlagen: " + err.code + " - ist das data/ Verzeichnis beschreibbar?" });
+        return sendJson(res, 500, { error: "host key store unavailable: " + err.message });
       }
-      if (onReload) onReload();
-      return sendJson(res, 200, { ok: true });
+    }
+
+    if (hostKeyMatch) {
+      const address = decode(hostKeyMatch[1]);
+      if (address === null || !ADDR_RE.test(address)) {
+        return sendJson(res, 400, { error: "invalid address (expected host:port)" });
+      }
+      const key = address.toLowerCase();
+      if (req.method === "PUT") {
+        let body;
+        try {
+          body = JSON.parse(await readBody(req));
+        } catch (err) {
+          return sendJson(res, 400, { error: "invalid JSON: " + err.message });
+        }
+        const fp = isPlainObject(body) ? body.fingerprint : undefined;
+        if (typeof fp !== "string" || !FP_RE.test(fp)) {
+          return sendJson(res, 400, { error: "fingerprint must look like SHA256:<43 base64 chars>" });
+        }
+        try {
+          const persisted = getKnownHosts().pin(key, fp);
+          return sendJson(res, 200, { ok: true, address: key, fingerprint: fp, persisted });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
+        }
+      }
+      if (req.method === "DELETE") {
+        try {
+          if (!getKnownHosts().forget(key)) return sendJson(res, 404, { error: "host key not found" });
+          return sendJson(res, 200, { ok: true });
+        } catch (err) {
+          return sendJson(res, 500, { error: "forget failed: " + err.message });
+        }
+      }
     }
 
     return sendJson(res, 404, { error: "not found" });
+  }
+
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch((err) => {
+      console.error("[admin] request error:", err.message);
+      if (!res.headersSent) sendJson(res, 500, { error: "internal error" });
+      else res.end();
+    });
   });
 
   server.on("close", () => clearInterval(sweep));
