@@ -120,19 +120,19 @@ let server;
   assert.strictEqual(r.status, 400, "no creds -> 400");
   console.log("PASS - validation rejects bad entries");
 
-  // 6. limit of 20
-  for (let i = 2; i <= 20; i++) {
+  // 6. limit of 50
+  for (let i = 2; i <= 50; i++) {
     r = await req("PUT", `/api/aliases/ssh${i}`, token, { host: "10.0.0.1", username: "u", password: "p" });
     assert.strictEqual(r.status, 200, `create ssh${i}`);
   }
-  r = await req("PUT", "/api/aliases/ssh21", token, { host: "10.0.0.1", username: "u", password: "p" });
-  assert.strictEqual(r.status, 400, "21st alias rejected");
+  r = await req("PUT", "/api/aliases/ssh51", token, { host: "10.0.0.1", username: "u", password: "p" });
+  assert.strictEqual(r.status, 400, "51st alias rejected");
   assert.ok(/maximum/.test(r.json.error || ""), "limit message");
-  console.log("PASS - 20 alias limit enforced");
+  console.log("PASS - 50 alias limit enforced");
 
     // Free one slot for the CLI test
-    r = await req("DELETE", "/api/aliases/ssh20", token);
-    assert.strictEqual(r.status, 200, "delete ssh20 ok");
+    r = await req("DELETE", "/api/aliases/ssh50", token);
+    assert.strictEqual(r.status, 200, "delete ssh50 ok");
 
     // 7. CLI list + add + remove end-to-end
   const env = { ...process.env, SSHMCP_ADMIN_BASE: base, SSHMCP_ADMIN_PASSWORD: password };
