@@ -19,7 +19,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 
-const MAX_ALIASES = 20;
+const MAX_ALIASES = 50;
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
 const FP_RE = /^SHA256:[A-Za-z0-9+/]{43}$/;
 const ADDR_RE = /^[A-Za-z0-9._:\[\]-]{1,260}$/;
